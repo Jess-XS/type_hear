@@ -1,0 +1,920 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  FileText,
+  Gauge,
+  Headphones,
+  HelpCircle,
+  List,
+  Loader2,
+  Moon,
+  Pause,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Sun,
+  Wand2,
+  Youtube,
+} from "lucide-react";
+import type { CuratedLessonSummary, LessonData, PhraseExplanation } from "../shared/types";
+import { YouTubePlayer, type YouTubePlayerHandle } from "./components/YouTubePlayer";
+import { DictationArea } from "./components/DictationArea";
+import { ExplanationCard } from "./components/ExplanationCard";
+import {
+  findHintEndIndex,
+  findNextTypeableIndex,
+  formatSeconds,
+  tokenizePhrase,
+} from "./utils/dictation";
+
+interface RecentEntry {
+  videoId: string;
+  title: string;
+  phraseIndex: number;
+  totalPhrases: number;
+  updatedAt: number;
+}
+
+const THEME_KEY = "typehear_theme";
+const RECENT_KEY = "typehear_recent";
+const SPEEDS = [0.75, 0.85, 1, 1.15];
+
+function loadRecents(): RecentEntry[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    return raw ? (JSON.parse(raw) as RecentEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecent(entry: RecentEntry): RecentEntry[] {
+  const existing = loadRecents().filter((r) => r.videoId !== entry.videoId);
+  const updated = [entry, ...existing].slice(0, 6);
+  localStorage.setItem(RECENT_KEY, JSON.stringify(updated));
+  return updated;
+}
+
+export function App() {
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === "light" ? "light" : "dark";
+  });
+
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [curated, setCurated] = useState<CuratedLessonSummary[]>([]);
+  const [recents, setRecents] = useState<RecentEntry[]>(loadRecents);
+
+  // Home inputs
+  const [urlInput, setUrlInput] = useState("");
+  const [useAiOnLoad, setUseAiOnLoad] = useState(true);
+  const [showManualBox, setShowManualBox] = useState(false);
+  const [manualTitle, setManualTitle] = useState("");
+  const [manualSubtitles, setManualSubtitles] = useState("");
+  const [loadingLesson, setLoadingLesson] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Active lesson state
+  const [lesson, setLesson] = useState<LessonData | null>(null);
+  const [phraseIndex, setPhraseIndex] = useState(0);
+  const [cursor, setCursor] = useState(0);
+  const [hintedIndices, setHintedIndices] = useState<Set<number>>(new Set());
+  const [errorTick, setErrorTick] = useState(0);
+  const [totalKeystrokes, setTotalKeystrokes] = useState(0);
+  const [correctKeystrokes, setCorrectKeystrokes] = useState(0);
+  const [completedIds, setCompletedIds] = useState<Set<number>>(new Set());
+
+  // Player & study UI controls
+  const playerRef = useRef<YouTubePlayerHandle | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [autoPause, setAutoPause] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [showTranslation, setShowTranslation] = useState(false);
+  const [showPhraseDrawer, setShowPhraseDrawer] = useState(false);
+
+  // AI Explanation & Enhance state
+  const [activeExplanation, setActiveExplanation] = useState<PhraseExplanation | null>(null);
+  const [loadingExplain, setLoadingExplain] = useState(false);
+  const [loadingEnhance, setLoadingEnhance] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  // Apply theme attribute
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  // Load server health + curated library on mount
+  useEffect(() => {
+    fetch("/api/health")
+      .then((r) => r.json())
+      .then((data: { aiEnabled?: boolean }) => {
+        setAiEnabled(Boolean(data.aiEnabled));
+      })
+      .catch(() => {});
+
+    fetch("/api/curated")
+      .then((r) => r.json())
+      .then((data: { items?: CuratedLessonSummary[] }) => {
+        setCurated(data.items ?? []);
+      })
+      .catch(() => {});
+  }, []);
+
+  const currentPhrase = lesson ? lesson.phrases[phraseIndex] ?? null : null;
+  const tokens = useMemo(
+    () => (currentPhrase ? tokenizePhrase(currentPhrase.text) : []),
+    [currentPhrase]
+  );
+  const isComplete = tokens.length > 0 && cursor >= tokens.length;
+
+  const accuracy = useMemo(() => {
+    if (totalKeystrokes === 0) return 100;
+    return Math.round((correctKeystrokes / totalKeystrokes) * 100);
+  }, [totalKeystrokes, correctKeystrokes]);
+
+  const resetPhraseTyping = useCallback((phraseText: string) => {
+    const nextTokens = tokenizePhrase(phraseText);
+    setCursor(findNextTypeableIndex(nextTokens, 0));
+    setHintedIndices(new Set());
+    setErrorTick(0);
+    setTotalKeystrokes(0);
+    setCorrectKeystrokes(0);
+    setShowTranslation(false);
+    setActiveExplanation(null);
+    setAiError(null);
+  }, []);
+
+  const goToPhrase = useCallback(
+    (index: number, autoPlay = true) => {
+      if (!lesson) return;
+      const clamped = Math.max(0, Math.min(lesson.phrases.length - 1, index));
+      const target = lesson.phrases[clamped];
+      setPhraseIndex(clamped);
+      resetPhraseTyping(target.text);
+      setRecents(
+        saveRecent({
+          videoId: lesson.videoId,
+          title: lesson.title,
+          phraseIndex: clamped,
+          totalPhrases: lesson.phrases.length,
+          updatedAt: Date.now(),
+        })
+      );
+      if (autoPlay) {
+        playerRef.current?.playSegment(target.start, target.end);
+      }
+    },
+    [lesson, resetPhraseTyping]
+  );
+
+  const openLesson = useCallback(
+    (data: LessonData, startIndex = 0) => {
+      const safeIndex = Math.max(0, Math.min(data.phrases.length - 1, startIndex));
+      setLesson(data);
+      setPhraseIndex(safeIndex);
+      setCompletedIds(new Set());
+      setShowPhraseDrawer(false);
+      resetPhraseTyping(data.phrases[safeIndex].text);
+      setRecents(
+        saveRecent({
+          videoId: data.videoId,
+          title: data.title,
+          phraseIndex: safeIndex,
+          totalPhrases: data.phrases.length,
+          updatedAt: Date.now(),
+        })
+      );
+    },
+    [resetPhraseTyping]
+  );
+
+  const handleOpenCurated = async (videoId: string, startIndex = 0) => {
+    setLoadingLesson(true);
+    setLoadError(null);
+    try {
+      const res = await fetch(`/api/curated/${videoId}`);
+      const data = (await res.json()) as LessonData & { error?: string };
+      if (!res.ok) throw new Error(data.error || "Erro ao carregar cena curada.");
+      openLesson(data, startIndex);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Erro ao carregar lição.");
+    } finally {
+      setLoadingLesson(false);
+    }
+  };
+
+  const handleLoadUrl = async (targetUrl = urlInput, startIndex = 0) => {
+    if (!targetUrl.trim()) {
+      setLoadError("Cole um link de vídeo do YouTube para começar.");
+      return;
+    }
+    setLoadingLesson(true);
+    setLoadError(null);
+    try {
+      const res = await fetch("/api/transcript", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: targetUrl.trim(), useAi: useAiOnLoad && aiEnabled }),
+      });
+      const data = (await res.json()) as LessonData & { error?: string };
+      if (!res.ok) throw new Error(data.error || "Não foi possível carregar este vídeo.");
+      openLesson(data, startIndex);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Erro inesperado.");
+    } finally {
+      setLoadingLesson(false);
+    }
+  };
+
+  const handleLoadManual = async () => {
+    if (!urlInput.trim() || !manualSubtitles.trim()) {
+      setLoadError("Informe o link do YouTube e cole o texto ou legenda (.srt).");
+      return;
+    }
+    setLoadingLesson(true);
+    setLoadError(null);
+    try {
+      const res = await fetch("/api/manual", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: urlInput.trim(),
+          title: manualTitle.trim(),
+          subtitles: manualSubtitles,
+          useAi: useAiOnLoad && aiEnabled,
+        }),
+      });
+      const data = (await res.json()) as LessonData & { error?: string };
+      if (!res.ok) throw new Error(data.error || "Erro ao processar legenda manual.");
+      openLesson(data, 0);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Erro inesperado.");
+    } finally {
+      setLoadingLesson(false);
+    }
+  };
+
+  const handleRepeatPhrase = useCallback(() => {
+    if (!currentPhrase) return;
+    playerRef.current?.playSegment(currentPhrase.start, currentPhrase.end);
+  }, [currentPhrase]);
+
+  const handleHint = useCallback(() => {
+    if (!currentPhrase || cursor >= tokens.length) return;
+    const nextIdx = findHintEndIndex(tokens, cursor);
+    setHintedIndices((prev) => {
+      const copy = new Set(prev);
+      for (let i = cursor; i < nextIdx; i++) {
+        if (tokens[i]?.isTypeable) copy.add(i);
+      }
+      return copy;
+    });
+    setCursor(nextIdx);
+    if (nextIdx >= tokens.length) {
+      setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
+    }
+  }, [currentPhrase, cursor, tokens]);
+
+  const handleExplainPhrase = async () => {
+    if (!lesson || !currentPhrase) return;
+    if (activeExplanation) {
+      setActiveExplanation(null);
+      return;
+    }
+    if (currentPhrase.explanation) {
+      setActiveExplanation(currentPhrase.explanation);
+      return;
+    }
+
+    setLoadingExplain(true);
+    setAiError(null);
+    try {
+      const prevText = lesson.phrases[phraseIndex - 1]?.text;
+      const nextText = lesson.phrases[phraseIndex + 1]?.text;
+      const res = await fetch("/api/ai/explain", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: lesson.videoId,
+          phraseId: currentPhrase.id,
+          text: currentPhrase.text,
+          prevText,
+          nextText,
+        }),
+      });
+      const data = (await res.json()) as { explanation?: PhraseExplanation; error?: string };
+      if (!res.ok || !data.explanation) {
+        throw new Error(data.error || "Não foi possível gerar explicação.");
+      }
+
+      setActiveExplanation(data.explanation);
+      setLesson((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          phrases: prev.phrases.map((p) =>
+            p.id === currentPhrase.id ? { ...p, explanation: data.explanation } : p
+          ),
+        };
+      });
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : "Erro ao chamar Gemini IA.");
+    } finally {
+      setLoadingExplain(false);
+    }
+  };
+
+  const handleEnhanceWithAi = async () => {
+    if (!lesson) return;
+    setLoadingEnhance(true);
+    setAiError(null);
+    try {
+      const res = await fetch("/api/ai/enhance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ videoId: lesson.videoId, phrases: lesson.phrases }),
+      });
+      const data = (await res.json()) as { phrases?: LessonData["phrases"]; error?: string };
+      if (!res.ok || !data.phrases) {
+        throw new Error(data.error || "Erro ao otimizar legendas com IA.");
+      }
+      const updated: LessonData = { ...lesson, aiEnhanced: true, phrases: data.phrases };
+      setLesson(updated);
+      resetPhraseTyping(updated.phrases[phraseIndex].text);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : "Erro ao otimizar com Gemini.");
+    } finally {
+      setLoadingEnhance(false);
+    }
+  };
+
+  // Global keyboard handler for dictation & study shortcuts
+  useEffect(() => {
+    if (!lesson || !currentPhrase) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      // Repeat current phrase: Tab or Ctrl+R
+      if (event.key === "Tab" || (event.ctrlKey && event.key.toLowerCase() === "r")) {
+        event.preventDefault();
+        handleRepeatPhrase();
+        return;
+      }
+
+      // Pause / Resume: Escape or Ctrl+Space
+      if (event.key === "Escape" || (event.ctrlKey && event.code === "Space")) {
+        event.preventDefault();
+        playerRef.current?.togglePlay();
+        return;
+      }
+
+      // Hint next word: Ctrl+H
+      if (event.ctrlKey && event.key.toLowerCase() === "h") {
+        event.preventDefault();
+        handleHint();
+        return;
+      }
+
+      // Toggle translation: Ctrl+T
+      if (event.ctrlKey && event.key.toLowerCase() === "t") {
+        event.preventDefault();
+        setShowTranslation((prev) => !prev);
+        return;
+      }
+
+      // Navigate phrases: Alt+ArrowRight / Alt+ArrowLeft
+      if (event.altKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        if (phraseIndex + 1 < lesson.phrases.length) goToPhrase(phraseIndex + 1, true);
+        return;
+      }
+      if (event.altKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        if (phraseIndex > 0) goToPhrase(phraseIndex - 1, true);
+        return;
+      }
+
+      // Enter advances when phrase is complete
+      if (event.key === "Enter" && isComplete) {
+        event.preventDefault();
+        if (phraseIndex + 1 < lesson.phrases.length) {
+          goToPhrase(phraseIndex + 1, true);
+        }
+        return;
+      }
+
+      // Ignore other modifier shortcuts
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+
+      // Single character typing into the dictation area
+      if (event.key.length === 1 && /[a-zA-Z0-9]/.test(event.key) && !isComplete) {
+        event.preventDefault();
+        const expected = tokens[cursor];
+        if (!expected) return;
+
+        setTotalKeystrokes((n) => n + 1);
+        if (event.key.toLowerCase() === expected.char.toLowerCase()) {
+          setCorrectKeystrokes((n) => n + 1);
+          const nextCursor = findNextTypeableIndex(tokens, cursor + 1);
+          setCursor(nextCursor);
+          if (nextCursor >= tokens.length) {
+            setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
+          }
+        } else {
+          setErrorTick((n) => n + 1);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    lesson,
+    currentPhrase,
+    cursor,
+    tokens,
+    isComplete,
+    phraseIndex,
+    handleRepeatPhrase,
+    handleHint,
+    goToPhrase,
+  ]);
+
+  const cycleSpeed = () => {
+    const idx = SPEEDS.indexOf(playbackRate);
+    const next = SPEEDS[(idx + 1) % SPEEDS.length];
+    setPlaybackRate(next);
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="top-nav">
+        <div className="nav-left">
+          <button
+            type="button"
+            className="brand"
+            onClick={() => {
+              playerRef.current?.pause();
+              setLesson(null);
+            }}
+          >
+            <Headphones size={21} />
+            <span>TypeHear</span>
+          </button>
+
+          {lesson && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                playerRef.current?.pause();
+                setLesson(null);
+              }}
+            >
+              <ArrowLeft size={15} />
+              Biblioteca
+            </button>
+          )}
+        </div>
+
+        <div className="nav-right">
+          <span className={`ai-pill ${aiEnabled ? "is-on" : ""}`}>
+            <Sparkles size={13} />
+            {aiEnabled ? "Gemini IA ativa" : "Modo gratuito (sem chave IA)"}
+          </span>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            aria-label="Alternar tema claro e escuro"
+            title={theme === "dark" ? "Mudar para modo claro" : "Mudar para modo escuro"}
+          >
+            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+        </div>
+      </header>
+
+      {!lesson ? (
+        <main className="home-main">
+          <section className="hero">
+            <h1>Ouça em inglês. Digite em tempo real.</h1>
+            <p>
+              Escolha uma cena pronta (custo zero) ou cole qualquer vídeo do YouTube com legendas
+              para praticar <em>listening</em> com ditado sincronizado e apoio de IA.
+            </p>
+
+            <form
+              className="url-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleLoadUrl();
+              }}
+            >
+              <div className="url-input-wrap">
+                <Youtube size={18} className="url-icon" />
+                <input
+                  type="text"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="Cole um link do YouTube (ex: https://www.youtube.com/watch?v=...)"
+                  aria-label="Link do vídeo do YouTube"
+                />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={loadingLesson}>
+                {loadingLesson ? (
+                  <>
+                    <Loader2 size={16} className="spin" /> Carregando...
+                  </>
+                ) : (
+                  "Começar"
+                )}
+              </button>
+            </form>
+
+            <div className="form-options">
+              {aiEnabled && (
+                <label className="checkbox-inline">
+                  <input
+                    type="checkbox"
+                    checked={useAiOnLoad}
+                    onChange={(e) => setUseAiOnLoad(e.target.checked)}
+                  />
+                  <span>Corrigir pontuação e gerar tradução PT-BR com Gemini (salvo em cache)</span>
+                </label>
+              )}
+
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setShowManualBox((v) => !v)}
+              >
+                <FileText size={14} />
+                {showManualBox ? "Ocultar legenda manual" : "Vídeo sem legenda? Colar .srt ou texto"}
+              </button>
+            </div>
+
+            {showManualBox && (
+              <div className="manual-box">
+                <input
+                  type="text"
+                  value={manualTitle}
+                  onChange={(e) => setManualTitle(e.target.value)}
+                  placeholder="Título opcional (ex: Friends S05E16)"
+                />
+                <textarea
+                  rows={5}
+                  value={manualSubtitles}
+                  onChange={(e) => setManualSubtitles(e.target.value)}
+                  placeholder="Cole aqui uma legenda .srt / .vtt ou uma frase em inglês por linha..."
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleLoadManual}
+                  disabled={loadingLesson}
+                >
+                  Carregar com legenda colada
+                </button>
+              </div>
+            )}
+
+            {loadError && <div className="error-banner">{loadError}</div>}
+          </section>
+
+          <section className="section-block">
+            <div className="section-header">
+              <h2>Biblioteca Curada</h2>
+              <span className="section-badge">Pronto para jogar • 0 custo de API</span>
+            </div>
+
+            <div className="curated-grid">
+              {curated.map((item) => (
+                <article key={item.videoId} className="curated-card">
+                  <div className="curated-thumb-wrap">
+                    <img
+                      src={`https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`}
+                      alt={item.title}
+                      className="curated-thumb"
+                    />
+                    <span className="duration-tag">{item.durationLabel}</span>
+                  </div>
+
+                  <div className="curated-body">
+                    <div className="curated-tags">
+                      <span className="tag">{item.category}</span>
+                      <span className="tag tag-level">{item.level}</span>
+                    </div>
+                    <h3>{item.title}</h3>
+                    <p>{item.description}</p>
+                    <div className="curated-footer">
+                      <span>{item.phraseCount} frases sincronizadas</span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => handleOpenCurated(item.videoId)}
+                        disabled={loadingLesson}
+                      >
+                        <Play size={14} /> Praticar
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+
+          {recents.length > 0 && (
+            <section className="section-block">
+              <div className="section-header">
+                <h2>Continuar de onde parou</h2>
+              </div>
+              <div className="recents-list">
+                {recents.map((item) => (
+                  <button
+                    key={item.videoId}
+                    type="button"
+                    className="recent-item"
+                    onClick={() => handleLoadUrl(item.videoId, item.phraseIndex)}
+                    disabled={loadingLesson}
+                  >
+                    <span className="recent-title">{item.title}</span>
+                    <span className="recent-progress">
+                      Frase {item.phraseIndex + 1} / {item.totalPhrases}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </main>
+      ) : (
+        <main className="study-main">
+          <div className="lesson-header">
+            <div>
+              <h1 className="lesson-title">{lesson.title}</h1>
+              <p className="lesson-sub">
+                {lesson.channel || "YouTube"} • Frase {phraseIndex + 1} de {lesson.phrases.length}{" "}
+                {currentPhrase
+                  ? `(${formatSeconds(currentPhrase.start)} – ${formatSeconds(currentPhrase.end)})`
+                  : ""}
+              </p>
+            </div>
+
+            <div className="lesson-header-actions">
+              {!lesson.aiEnhanced && aiEnabled && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleEnhanceWithAi}
+                  disabled={loadingEnhance}
+                >
+                  {loadingEnhance ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <Wand2 size={14} />
+                  )}
+                  Pontuar e Traduzir com IA
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowPhraseDrawer((v) => !v)}
+              >
+                <List size={15} />
+                Frases ({completedIds.size}/{lesson.phrases.length})
+              </button>
+            </div>
+          </div>
+
+          <div className="progress-track">
+            <div
+              className="progress-fill"
+              style={{
+                width: `${Math.round(((phraseIndex + 1) / lesson.phrases.length) * 100)}%`,
+              }}
+            />
+          </div>
+
+          {currentPhrase && (
+            <>
+              <YouTubePlayer
+                ref={playerRef}
+                videoId={lesson.videoId}
+                segmentStart={currentPhrase.start}
+                segmentEnd={currentPhrase.end}
+                autoPause={autoPause}
+                playbackRate={playbackRate}
+                onPlayingChange={setIsPlaying}
+              />
+
+              <div className="controls-bar">
+                <div className="controls-group">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => goToPhrase(phraseIndex - 1, true)}
+                    disabled={phraseIndex === 0}
+                    title="Frase anterior (Alt + ←)"
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => playerRef.current?.togglePlay()}
+                    title="Pausar / Continuar (Esc ou Ctrl + Espaço)"
+                  >
+                    {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+                    {isPlaying ? "Pausar" : "Ouvir"}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleRepeatPhrase}
+                    title="Repetir frase (Tab ou Ctrl + R)"
+                  >
+                    <RotateCcw size={15} />
+                    Repetir
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => goToPhrase(phraseIndex + 1, true)}
+                    disabled={phraseIndex + 1 >= lesson.phrases.length}
+                    title="Próxima frase (Alt + →)"
+                  >
+                    <ChevronRight size={16} />
+                  </button>
+                </div>
+
+                <div className="controls-group">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleHint}
+                    disabled={isComplete}
+                    title="Revelar próxima palavra (Ctrl + H)"
+                  >
+                    <HelpCircle size={15} />
+                    Dica
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={cycleSpeed}
+                    title="Velocidade do áudio"
+                  >
+                    <Gauge size={15} />
+                    {playbackRate}×
+                  </button>
+
+                  <label className="autopause-toggle" title="Pausa automaticamente no final de cada frase">
+                    <input
+                      type="checkbox"
+                      checked={autoPause}
+                      onChange={(e) => setAutoPause(e.target.checked)}
+                    />
+                    <span>Auto-pausa</span>
+                  </label>
+                </div>
+              </div>
+
+              <DictationArea
+                text={currentPhrase.text}
+                tokens={tokens}
+                cursor={cursor}
+                hintedIndices={hintedIndices}
+                errorTick={errorTick}
+                isComplete={isComplete}
+                accuracy={accuracy}
+                onFocusTyping={() => {
+                  // Ensure focus isn't stuck on a button
+                  if (document.activeElement instanceof HTMLElement) {
+                    document.activeElement.blur();
+                  }
+                }}
+                onNextPhrase={() => goToPhrase(phraseIndex + 1, true)}
+                hasNext={phraseIndex + 1 < lesson.phrases.length}
+              />
+
+              <div className="support-bar">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowTranslation((v) => !v)}
+                >
+                  {showTranslation ? <EyeOff size={15} /> : <Eye size={15} />}
+                  {showTranslation ? "Ocultar tradução" : "Mostrar tradução (PT-BR)"}
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleExplainPhrase}
+                  disabled={loadingExplain}
+                >
+                  {loadingExplain ? (
+                    <Loader2 size={15} className="spin" />
+                  ) : (
+                    <Sparkles size={15} />
+                  )}
+                  {activeExplanation ? "Ocultar explicação" : "Explicar frase"}
+                </button>
+              </div>
+
+              {showTranslation && (
+                <div className="translation-box">
+                  {currentPhrase.translationPt ? (
+                    <p>{currentPhrase.translationPt}</p>
+                  ) : (
+                    <p className="translation-empty">
+                      Tradução ainda não gerada para este vídeo.{" "}
+                      {aiEnabled
+                        ? 'Clique em "Pontuar e Traduzir com IA" no topo para gerar com Gemini.'
+                        : "Adicione sua GEMINI_API_KEY no arquivo .env para ativar traduções automáticas em qualquer vídeo do YouTube."}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {aiError && <div className="error-banner">{aiError}</div>}
+
+              {activeExplanation && (
+                <ExplanationCard
+                  explanation={activeExplanation}
+                  onClose={() => setActiveExplanation(null)}
+                />
+              )}
+
+              <div className="shortcuts-bar">
+                <span>
+                  <kbd>Tab</kbd> Repetir
+                </span>
+                <span>
+                  <kbd>Esc</kbd> Pausar/Ouvir
+                </span>
+                <span>
+                  <kbd>Ctrl</kbd>+<kbd>H</kbd> Dica
+                </span>
+                <span>
+                  <kbd>Ctrl</kbd>+<kbd>T</kbd> Tradução
+                </span>
+                <span>
+                  <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> Trocar frase
+                </span>
+              </div>
+
+              {showPhraseDrawer && (
+                <section className="drawer-card">
+                  <h3>Todas as frases do vídeo</h3>
+                  <div className="drawer-list">
+                    {lesson.phrases.map((p, idx) => {
+                      const done = completedIds.has(p.id);
+                      const active = idx === phraseIndex;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`drawer-item ${active ? "is-active" : ""} ${done ? "is-done" : ""}`}
+                          onClick={() => goToPhrase(idx, true)}
+                        >
+                          <span className="drawer-time">
+                            #{idx + 1} • {formatSeconds(p.start)}
+                          </span>
+                          <span className="drawer-preview">
+                            {done || active ? p.text : p.text.replace(/[a-zA-Z0-9]/g, "•")}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </main>
+      )}
+    </div>
+  );
+}
