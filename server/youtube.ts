@@ -250,7 +250,8 @@ function parseTimedTextBody(body: string): RawSegment[] {
     }
   }
 
-  // Format 2: timedtext format="3" (<p t="ms" d="ms"><s>...</s></p>)
+  // Format 2: timedtext format="3" (<p t="ms" d="ms"><s t="offset">...</s></p>)
+  // Splits at sentence punctuation or noticeable pauses using word-level timestamps
   if (trimmed.includes("<p ")) {
     const segments: RawSegment[] = [];
     const pRegex = /<p\b[^>]*\bt="(\d+)"[^>]*>([\s\S]*?)<\/p>/g;
@@ -258,21 +259,81 @@ function parseTimedTextBody(body: string): RawSegment[] {
 
     while ((match = pRegex.exec(trimmed)) !== null) {
       const fullTag = match[0];
-      const startMs = parseInt(match[1], 10);
+      const pStartMs = parseInt(match[1], 10);
       const durMatch = fullTag.match(/\bd="(\d+)"/);
-      const durMs = durMatch ? parseInt(durMatch[1], 10) : 2500;
+      const pDurMs = durMatch ? parseInt(durMatch[1], 10) : 2500;
       const inner = match[2];
 
-      const sMatches = Array.from(inner.matchAll(/<s\b[^>]*>([\s\S]*?)<\/s>/g));
-      const rawText = sMatches.length > 0 ? sMatches.map((m) => m[1]).join("") : inner;
-      const cleaned = cleanCaptionText(rawText);
-      if (!cleaned || Number.isNaN(startMs)) continue;
+      const sRegex = /<s\b([^>]*)>([\s\S]*?)<\/s>/g;
+      const wordItems: Array<{ startSec: number; text: string }> = [];
+      let sm: RegExpExecArray | null;
+      while ((sm = sRegex.exec(inner)) !== null) {
+        const offMatch = sm[1].match(/\bt="(\d+)"/);
+        const offsetMs = offMatch ? parseInt(offMatch[1], 10) : 0;
+        const wordText = cleanCaptionText(sm[2]);
+        if (!wordText) continue;
+        wordItems.push({
+          startSec: (pStartMs + offsetMs) / 1000,
+          text: wordText,
+        });
+      }
 
-      segments.push({
-        start: startMs / 1000,
-        duration: Math.max(0.5, durMs / 1000),
-        text: cleaned,
-      });
+      if (wordItems.length === 0) {
+        const cleaned = cleanCaptionText(inner);
+        if (cleaned && !Number.isNaN(pStartMs)) {
+          segments.push({
+            start: pStartMs / 1000,
+            duration: Math.max(0.5, pDurMs / 1000),
+            text: cleaned,
+          });
+        }
+        continue;
+      }
+
+      let chunkStart = wordItems[0].startSec;
+      let chunkWords: string[] = [];
+      let prevWordSec = wordItems[0].startSec;
+
+      for (let i = 0; i < wordItems.length; i++) {
+        const item = wordItems[i];
+        const gapFromPrev = item.startSec - prevWordSec;
+
+        if (chunkWords.length > 0 && gapFromPrev >= 0.85) {
+          segments.push({
+            start: chunkStart,
+            duration: Math.max(0.4, item.startSec - chunkStart - 0.08),
+            text: chunkWords.join(" "),
+          });
+          chunkStart = item.startSec;
+          chunkWords = [];
+        }
+
+        chunkWords.push(item.text);
+        prevWordSec = item.startSec;
+
+        if (/[.!?]["']?$/.test(item.text)) {
+          const nextStartSec =
+            i + 1 < wordItems.length ? wordItems[i + 1].startSec : (pStartMs + pDurMs) / 1000;
+          segments.push({
+            start: chunkStart,
+            duration: Math.max(0.4, nextStartSec - chunkStart - 0.06),
+            text: chunkWords.join(" "),
+          });
+          chunkWords = [];
+          if (i + 1 < wordItems.length) {
+            chunkStart = wordItems[i + 1].startSec;
+          }
+        }
+      }
+
+      if (chunkWords.length > 0) {
+        const endSec = (pStartMs + pDurMs) / 1000;
+        segments.push({
+          start: chunkStart,
+          duration: Math.max(0.4, endSec - chunkStart),
+          text: chunkWords.join(" "),
+        });
+      }
     }
 
     if (segments.length > 0) return segments;

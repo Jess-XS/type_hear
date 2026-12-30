@@ -21,6 +21,8 @@ import {
   Youtube,
 } from "lucide-react";
 import type { CuratedLessonSummary, LessonData, PhraseExplanation } from "../shared/types";
+import { getCuratedLesson, listCuratedLessons } from "../shared/curated";
+import { extractVideoId, parseManualSubtitles } from "../shared/subtitles";
 import { YouTubePlayer, type YouTubePlayerHandle } from "./components/YouTubePlayer";
 import { DictationArea } from "./components/DictationArea";
 import { ExplanationCard } from "./components/ExplanationCard";
@@ -66,7 +68,8 @@ export function App() {
   });
 
   const [aiEnabled, setAiEnabled] = useState(false);
-  const [curated, setCurated] = useState<CuratedLessonSummary[]>([]);
+  const [backendAvailable, setBackendAvailable] = useState(true);
+  const [curated, setCurated] = useState<CuratedLessonSummary[]>(() => listCuratedLessons());
   const [recents, setRecents] = useState<RecentEntry[]>(loadRecents);
 
   // Home inputs
@@ -108,21 +111,35 @@ export function App() {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
-  // Load server health + curated library on mount
+  // Load server health + curated library on mount (with static fallback for GitHub Pages)
   useEffect(() => {
     fetch("/api/health")
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error("offline");
+        return r.json();
+      })
       .then((data: { aiEnabled?: boolean }) => {
+        setBackendAvailable(true);
         setAiEnabled(Boolean(data.aiEnabled));
       })
-      .catch(() => {});
+      .catch(() => {
+        setBackendAvailable(false);
+        setAiEnabled(false);
+      });
 
     fetch("/api/curated")
-      .then((r) => r.json())
-      .then((data: { items?: CuratedLessonSummary[] }) => {
-        setCurated(data.items ?? []);
+      .then((r) => {
+        if (!r.ok) throw new Error("offline");
+        return r.json();
       })
-      .catch(() => {});
+      .then((data: { items?: CuratedLessonSummary[] }) => {
+        if (data.items && data.items.length > 0) {
+          setCurated(data.items);
+        }
+      })
+      .catch(() => {
+        setCurated(listCuratedLessons());
+      });
   }, []);
 
   const currentPhrase = lesson ? lesson.phrases[phraseIndex] ?? null : null;
@@ -197,12 +214,24 @@ export function App() {
     setLoadingLesson(true);
     setLoadError(null);
     try {
-      const res = await fetch(`/api/curated/${videoId}`);
-      const data = (await res.json()) as LessonData & { error?: string };
-      if (!res.ok) throw new Error(data.error || "Erro ao carregar cena curada.");
-      openLesson(data, startIndex);
+      if (backendAvailable) {
+        const res = await fetch(`/api/curated/${videoId}`);
+        if (res.ok) {
+          const data = (await res.json()) as LessonData;
+          openLesson(data, startIndex);
+          return;
+        }
+      }
+      const local = getCuratedLesson(videoId);
+      if (!local) throw new Error("Cena curada não encontrada.");
+      openLesson(local, startIndex);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Erro ao carregar lição.");
+      const local = getCuratedLesson(videoId);
+      if (local) {
+        openLesson(local, startIndex);
+      } else {
+        setLoadError(err instanceof Error ? err.message : "Erro ao carregar lição.");
+      }
     } finally {
       setLoadingLesson(false);
     }
@@ -213,6 +242,24 @@ export function App() {
       setLoadError("Cole um link de vídeo do YouTube para começar.");
       return;
     }
+
+    const parsedId = extractVideoId(targetUrl);
+    if (parsedId) {
+      const localCurated = getCuratedLesson(parsedId);
+      if (localCurated) {
+        openLesson(localCurated, startIndex);
+        return;
+      }
+    }
+
+    if (!backendAvailable) {
+      setLoadError(
+        'Na versão estática online, escolha uma cena da Biblioteca Curada ou clique em "Colar .srt ou texto" para praticar com qualquer vídeo do YouTube.'
+      );
+      setShowManualBox(true);
+      return;
+    }
+
     setLoadingLesson(true);
     setLoadError(null);
     try {
@@ -236,6 +283,32 @@ export function App() {
       setLoadError("Informe o link do YouTube e cole o texto ou legenda (.srt).");
       return;
     }
+
+    const videoId = extractVideoId(urlInput);
+    if (!videoId) {
+      setLoadError("Link do YouTube inválido.");
+      return;
+    }
+
+    if (!backendAvailable) {
+      const phrases = parseManualSubtitles(manualSubtitles);
+      if (phrases.length === 0) {
+        setLoadError("Não foi possível extrair frases válidas do texto informado.");
+        return;
+      }
+      openLesson(
+        {
+          videoId,
+          title: manualTitle.trim() || `Vídeo personalizado (${videoId})`,
+          source: "manual",
+          aiEnhanced: false,
+          phrases,
+        },
+        0
+      );
+      return;
+    }
+
     setLoadingLesson(true);
     setLoadError(null);
     try {

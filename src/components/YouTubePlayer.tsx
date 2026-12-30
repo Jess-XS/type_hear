@@ -198,10 +198,10 @@ export const YouTubePlayer = forwardRef<YouTubePlayerHandle, YouTubePlayerProps>
         if (state !== window.YT.PlayerState.PLAYING) return;
 
         const now = playerRef.current.getCurrentTime();
-        if (now >= boundsRef.current.end) {
+        if (now >= boundsRef.current.end - 0.04) {
           playerRef.current.pauseVideo();
         }
-      }, 90);
+      }, 50);
 
       return () => window.clearInterval(interval);
     }, []);
