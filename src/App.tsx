@@ -72,6 +72,7 @@ export function App() {
   const [aiEnabled, setAiEnabled] = useState(false);
   const [backendAvailable, setBackendAvailable] = useState(true);
   const [curated, setCurated] = useState<CuratedLessonSummary[]>(() => listCuratedLessons());
+  const [levelFilter, setLevelFilter] = useState<"Todos" | "Iniciante" | "Intermediário">("Todos");
   const [recents, setRecents] = useState<RecentEntry[]>(loadRecents);
 
   // Home inputs
@@ -95,6 +96,8 @@ export function App() {
 
   // Player & study UI controls
   const playerRef = useRef<YouTubePlayerHandle | null>(null);
+  const mobileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isInputFocused, setIsInputFocused] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [autoPause, setAutoPause] = useState(true);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -159,6 +162,55 @@ export function App() {
   const currentWordRange = useMemo(
     () => (tokens.length > 0 && !isComplete ? getCurrentWordRange(tokens, cursor) : null),
     [tokens, cursor, isComplete]
+  );
+
+  const filteredCurated = useMemo(() => {
+    if (levelFilter === "Todos") return curated;
+    return curated.filter((item) => item.level === levelFilter);
+  }, [curated, levelFilter]);
+
+  const focusMobileTyping = useCallback(() => {
+    mobileInputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  // Process typed characters from either desktop keydown or mobile virtual keyboard input
+  const processTypedText = useCallback(
+    (rawText: string) => {
+      if (!currentPhrase || tokens.length === 0) return;
+
+      const chars = Array.from(rawText).filter((ch) => /[a-zA-Z0-9]/.test(ch));
+      if (chars.length === 0) return;
+
+      let localCursor = cursor;
+      let addedTotal = 0;
+      let addedCorrect = 0;
+      let hadError = false;
+
+      for (const ch of chars) {
+        if (localCursor >= tokens.length) break;
+        const expected = tokens[localCursor];
+        if (!expected) break;
+
+        addedTotal++;
+        if (ch.toLowerCase() === expected.char.toLowerCase()) {
+          addedCorrect++;
+          localCursor = findNextTypeableIndex(tokens, localCursor + 1);
+        } else {
+          hadError = true;
+        }
+      }
+
+      if (addedTotal > 0) setTotalKeystrokes((n) => n + addedTotal);
+      if (addedCorrect > 0) setCorrectKeystrokes((n) => n + addedCorrect);
+      if (hadError) setErrorTick((n) => n + 1);
+      if (localCursor !== cursor) {
+        setCursor(localCursor);
+        if (localCursor >= tokens.length) {
+          setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
+        }
+      }
+    },
+    [currentPhrase, tokens, cursor]
   );
 
   // Reset progressive hint stage whenever the learner advances to a different word
@@ -500,8 +552,11 @@ export function App() {
 
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
+      const isMobileTypingField = target === mobileInputRef.current;
+
       if (
         target &&
+        !isMobileTypingField &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.isContentEditable)
@@ -558,26 +613,16 @@ export function App() {
         return;
       }
 
+      // If the hidden mobile input is focused, let its onChange handle character input (prevents double-typing)
+      if (isMobileTypingField) return;
+
       // Ignore other modifier shortcuts
       if (event.ctrlKey || event.metaKey || event.altKey) return;
 
-      // Single character typing into the dictation area
+      // Single character typing on desktop when no input is focused
       if (event.key.length === 1 && /[a-zA-Z0-9]/.test(event.key) && !isComplete) {
         event.preventDefault();
-        const expected = tokens[cursor];
-        if (!expected) return;
-
-        setTotalKeystrokes((n) => n + 1);
-        if (event.key.toLowerCase() === expected.char.toLowerCase()) {
-          setCorrectKeystrokes((n) => n + 1);
-          const nextCursor = findNextTypeableIndex(tokens, cursor + 1);
-          setCursor(nextCursor);
-          if (nextCursor >= tokens.length) {
-            setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
-          }
-        } else {
-          setErrorTick((n) => n + 1);
-        }
+        processTypedText(event.key);
       }
     };
 
@@ -586,13 +631,12 @@ export function App() {
   }, [
     lesson,
     currentPhrase,
-    cursor,
-    tokens,
     isComplete,
     phraseIndex,
     handleRepeatPhrase,
     handleHint,
     goToPhrase,
+    processTypedText,
   ]);
 
   const cycleSpeed = () => {
@@ -739,12 +783,29 @@ export function App() {
 
           <section className="section-block">
             <div className="section-header">
-              <h2>Biblioteca Curada</h2>
-              <span className="section-badge">Pronto para jogar • 0 custo de API</span>
+              <div>
+                <h2>Biblioteca Curada</h2>
+                <span className="section-badge">Pronto para praticar no PC ou celular • 0 custo de API</span>
+              </div>
+
+              <div className="level-filter" role="tablist" aria-label="Filtrar por nível">
+                {(["Todos", "Iniciante", "Intermediário"] as const).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    role="tab"
+                    aria-selected={levelFilter === lvl}
+                    className={`filter-pill ${levelFilter === lvl ? "is-active" : ""}`}
+                    onClick={() => setLevelFilter(lvl)}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="curated-grid">
-              {curated.map((item) => (
+              {filteredCurated.map((item) => (
                 <article key={item.videoId} className="curated-card">
                   <div className="curated-thumb-wrap">
                     <img
@@ -758,10 +819,15 @@ export function App() {
                   <div className="curated-body">
                     <div className="curated-tags">
                       <span className="tag">{item.category}</span>
-                      <span className="tag tag-level">{item.level}</span>
+                      <span
+                        className={`tag ${item.level === "Iniciante" ? "tag-easy" : "tag-level"}`}
+                      >
+                        {item.level}
+                      </span>
                     </div>
                     <h3>{item.title}</h3>
                     <p>{item.description}</p>
+                    <div className="level-desc-box">{item.levelDescription}</div>
                     <div className="curated-footer">
                       <span>{item.phraseCount} frases sincronizadas</span>
                       <button
@@ -814,6 +880,9 @@ export function App() {
                   ? `(${formatSeconds(currentPhrase.start)} – ${formatSeconds(currentPhrase.end)})`
                   : ""}
               </p>
+              {lesson.levelDescription && (
+                <p className="lesson-level-note">{lesson.levelDescription}</p>
+              )}
             </div>
 
             <div className="lesson-header-actions">
@@ -955,12 +1024,11 @@ export function App() {
                 errorTick={errorTick}
                 isComplete={isComplete}
                 accuracy={accuracy}
-                onFocusTyping={() => {
-                  // Ensure focus isn't stuck on a button
-                  if (document.activeElement instanceof HTMLElement) {
-                    document.activeElement.blur();
-                  }
-                }}
+                mobileInputRef={mobileInputRef}
+                isInputFocused={isInputFocused}
+                onInputFocusChange={setIsInputFocused}
+                onMobileInput={processTypedText}
+                onFocusTyping={focusMobileTyping}
                 onNextPhrase={() => goToPhrase(phraseIndex + 1, true)}
                 hasNext={phraseIndex + 1 < lesson.phrases.length}
               />

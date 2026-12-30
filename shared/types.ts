@@ -26,6 +26,7 @@ export interface LessonData {
   channel?: string;
   category?: string;
   level?: DifficultyLevel;
+  levelDescription?: string;
   source: "curated" | "youtube" | "manual";
   aiEnhanced: boolean;
   phrases: Phrase[];
@@ -37,6 +38,7 @@ export interface CuratedLessonSummary {
   channel: string;
   category: string;
   level: DifficultyLevel;
+  levelDescription: string;
   durationLabel: string;
   description: string;
   phraseCount: number;

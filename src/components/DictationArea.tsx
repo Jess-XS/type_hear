@@ -1,4 +1,5 @@
-import { CheckCircle2, Lightbulb, Sparkles } from "lucide-react";
+import type { RefObject } from "react";
+import { CheckCircle2, Keyboard, Lightbulb, Sparkles } from "lucide-react";
 import type { DictationToken } from "../utils/dictation";
 import { countWords } from "../utils/dictation";
 
@@ -12,6 +13,10 @@ interface DictationAreaProps {
   errorTick: number;
   isComplete: boolean;
   accuracy: number;
+  mobileInputRef: RefObject<HTMLInputElement>;
+  isInputFocused: boolean;
+  onInputFocusChange: (focused: boolean) => void;
+  onMobileInput: (rawText: string) => void;
   onFocusTyping: () => void;
   onNextPhrase: () => void;
   hasNext: boolean;
@@ -27,6 +32,10 @@ export function DictationArea({
   errorTick,
   isComplete,
   accuracy,
+  mobileInputRef,
+  isInputFocused,
+  onInputFocusChange,
+  onMobileInput,
   onFocusTyping,
   onNextPhrase,
   hasNext,
@@ -55,11 +64,40 @@ export function DictationArea({
 
   return (
     <div
-      className={`dictation-card ${isComplete ? "is-complete" : ""}`}
+      className={`dictation-card ${isComplete ? "is-complete" : ""} ${isInputFocused ? "is-focused" : ""}`}
       onClick={onFocusTyping}
       role="region"
       aria-label="Área de ditado interativo"
     >
+      {/* Input real (invisível, 16px para evitar zoom no iOS) que ativa o teclado virtual no celular */}
+      <input
+        ref={mobileInputRef}
+        type="text"
+        className="mobile-typing-input"
+        inputMode="text"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        enterKeyHint={hasNext ? "next" : "done"}
+        aria-label="Digite o que ouvir no áudio"
+        onFocus={() => onInputFocusChange(true)}
+        onBlur={() => onInputFocusChange(false)}
+        onChange={(e) => {
+          const val = e.target.value;
+          if (val) {
+            onMobileInput(val);
+            e.target.value = "";
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && isComplete && hasNext) {
+            e.preventDefault();
+            onNextPhrase();
+          }
+        }}
+      />
+
       <div className="dictation-meta">
         <span>
           {totalWords} {totalWords === 1 ? "palavra" : "palavras"} • {typedLetters}/{totalLetters}{" "}
@@ -141,8 +179,8 @@ export function DictationArea({
             <span>{hintClueText}</span>
             <span className="hint-next-step">
               {hintStage === 1
-                ? " (Pressione Alt + H novamente para revelar a 1ª letra)"
-                : " (Pressione Alt + H mais uma vez para revelar a palavra inteira)"}
+                ? " (Toque em Dica ou pressione Alt + H novamente para revelar a 1ª letra)"
+                : " (Toque em Dica ou pressione Alt + H mais uma vez para revelar a palavra inteira)"}
             </span>
           </div>
         </div>
@@ -155,7 +193,14 @@ export function DictationArea({
             Frase concluída!
           </span>
           {hasNext ? (
-            <button type="button" className="btn btn-primary btn-sm" onClick={onNextPhrase}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNextPhrase();
+              }}
+            >
               Próxima frase (Enter)
             </button>
           ) : (
@@ -165,12 +210,26 @@ export function DictationArea({
           )}
         </div>
       ) : (
-        <div className="typing-prompt">
-          <Lightbulb size={14} />
-          <span>
-            Digite diretamente no teclado o que você ouvir — pontuação e maiúsculas são ajustadas
-            automaticamente.
-          </span>
+        <div className="typing-footer">
+          <div className="typing-prompt">
+            <Lightbulb size={14} />
+            <span>
+              Toque aqui ou digite diretamente no teclado — pontuação e maiúsculas são ajustadas
+              automaticamente.
+            </span>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm mobile-kbd-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onFocusTyping();
+            }}
+          >
+            <Keyboard size={15} />
+            {isInputFocused ? "Teclado ativo" : "Abrir teclado"}
+          </button>
         </div>
       )}
     </div>
