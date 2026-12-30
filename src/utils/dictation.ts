@@ -4,6 +4,13 @@ export interface DictationToken {
   isTypeable: boolean;
 }
 
+export interface WordRange {
+  start: number;
+  end: number;
+  word: string;
+  letterCount: number;
+}
+
 export function isTypeableChar(ch: string): boolean {
   return /[a-zA-Z0-9]/.test(ch);
 }
@@ -23,21 +30,42 @@ export function findNextTypeableIndex(tokens: DictationToken[], fromIndex: numbe
   return tokens.length;
 }
 
+function isWordBoundaryChar(token: DictationToken): boolean {
+  if (token.isTypeable) return false;
+  return token.char !== "'" && token.char !== "’" && token.char !== "-";
+}
+
 /**
- * Reveals the rest of the current word (up to the next space or punctuation boundary).
+ * Returns the full word range containing `cursor` (using token indices [start, end)).
+ */
+export function getCurrentWordRange(tokens: DictationToken[], cursor: number): WordRange | null {
+  if (cursor >= tokens.length) return null;
+
+  let start = cursor;
+  while (start > 0 && !isWordBoundaryChar(tokens[start - 1])) {
+    start--;
+  }
+
+  let end = cursor;
+  while (end < tokens.length && !isWordBoundaryChar(tokens[end])) {
+    end++;
+  }
+
+  const slice = tokens.slice(start, end);
+  const word = slice.map((t) => t.char).join("");
+  const letterCount = slice.filter((t) => t.isTypeable).length;
+
+  return { start, end, word, letterCount };
+}
+
+/**
+ * Reveals the rest of the current word (up to the next word boundary).
  */
 export function findHintEndIndex(tokens: DictationToken[], currentCursor: number): number {
   if (currentCursor >= tokens.length) return tokens.length;
-
-  let i = currentCursor;
-  // Advance across the current word's typeable characters (and internal apostrophes/hyphens)
-  while (i < tokens.length) {
-    const ch = tokens[i].char;
-    if (ch === " ") break;
-    if (!tokens[i].isTypeable && ch !== "'" && ch !== "’" && ch !== "-") break;
-    i++;
-  }
-  return findNextTypeableIndex(tokens, i);
+  const range = getCurrentWordRange(tokens, currentCursor);
+  if (!range) return tokens.length;
+  return findNextTypeableIndex(tokens, range.end);
 }
 
 export function countWords(text: string): number {

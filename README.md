@@ -12,12 +12,12 @@ Plataforma pessoal de estudo de inglês por meio de vídeos do YouTube, inspirad
 - **Apoio com Google Gemini API (opcional):** correção de pontuação/segmentação, tradução PT-BR sob demanda e botão **Explicar frase** (*phrasal verbs*, gramática e *connected speech*).
 - **Dark Mode e Light Mode** + histórico recente salvo no navegador.
 
-## Atalhos de Teclado
+## Atalhos de Teclado (sem conflito com o navegador)
 
-- `Tab` ou `Ctrl + R` — Repetir frase atual
-- `Esc` ou `Ctrl + Espaço` — Pausar / Continuar vídeo
-- `Ctrl + H` — Dica (revela a próxima palavra)
-- `Ctrl + T` — Mostrar / Ocultar tradução PT-BR
+- `Tab` ou `Alt + R` — Repetir frase atual
+- `Esc` ou `Alt + Espaço` — Pausar / Continuar vídeo
+- `Alt + H` ou `F2` — Dica progressiva em 3 níveis (1º: definição/pista → 2º: 1ª letra → 3º: palavra inteira)
+- `Alt + T` ou `F4` — Mostrar / Ocultar tradução PT-BR
 - `Alt + ←` / `Alt + →` — Frase anterior / Próxima frase
 - `Enter` — Avançar ao concluir a frase atual
 

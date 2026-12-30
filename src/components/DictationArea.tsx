@@ -7,6 +7,8 @@ interface DictationAreaProps {
   tokens: DictationToken[];
   cursor: number;
   hintedIndices: Set<number>;
+  hintStage: 0 | 1 | 2;
+  hintClueText: string | null;
   errorTick: number;
   isComplete: boolean;
   accuracy: number;
@@ -20,6 +22,8 @@ export function DictationArea({
   tokens,
   cursor,
   hintedIndices,
+  hintStage,
+  hintClueText,
   errorTick,
   isComplete,
   accuracy,
@@ -124,6 +128,25 @@ export function DictationArea({
           );
         })}
       </div>
+
+      {!isComplete && hintClueText && (
+        <div className="hint-banner" role="status" aria-live="polite">
+          <Lightbulb size={16} className="hint-banner-icon" />
+          <div className="hint-banner-body">
+            <strong>
+              {hintStage === 1
+                ? "Dica 1/3 — Pista da palavra:"
+                : "Dica 2/3 — 1ª letra revelada:"}
+            </strong>{" "}
+            <span>{hintClueText}</span>
+            <span className="hint-next-step">
+              {hintStage === 1
+                ? " (Pressione Alt + H novamente para revelar a 1ª letra)"
+                : " (Pressione Alt + H mais uma vez para revelar a palavra inteira)"}
+            </span>
+          </div>
+        </div>
+      )}
 
       {isComplete ? (
         <div className="complete-bar">

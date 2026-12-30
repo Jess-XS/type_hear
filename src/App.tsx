@@ -30,8 +30,10 @@ import {
   findHintEndIndex,
   findNextTypeableIndex,
   formatSeconds,
+  getCurrentWordRange,
   tokenizePhrase,
 } from "./utils/dictation";
+import { getWordClue } from "./utils/wordHints";
 
 interface RecentEntry {
   videoId: string;
@@ -105,6 +107,12 @@ export function App() {
   const [loadingEnhance, setLoadingEnhance] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
 
+  // 3-stage progressive hint state for the current word (0: none, 1: clue shown, 2: 1st letter shown)
+  const [hintWordStart, setHintWordStart] = useState<number | null>(null);
+  const [hintStage, setHintStage] = useState<0 | 1 | 2>(0);
+  const [hintClueText, setHintClueText] = useState<string | null>(null);
+  const [loadingHint, setLoadingHint] = useState(false);
+
   // Apply theme attribute
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -148,6 +156,21 @@ export function App() {
     [currentPhrase]
   );
   const isComplete = tokens.length > 0 && cursor >= tokens.length;
+  const currentWordRange = useMemo(
+    () => (tokens.length > 0 && !isComplete ? getCurrentWordRange(tokens, cursor) : null),
+    [tokens, cursor, isComplete]
+  );
+
+  // Reset progressive hint stage whenever the learner advances to a different word
+  useEffect(() => {
+    const activeStart = currentWordRange ? currentWordRange.start : null;
+    if (activeStart !== hintWordStart) {
+      setHintWordStart(activeStart);
+      setHintStage(0);
+      setHintClueText(null);
+      setLoadingHint(false);
+    }
+  }, [currentWordRange, hintWordStart]);
 
   const accuracy = useMemo(() => {
     if (totalKeystrokes === 0) return 100;
@@ -164,6 +187,10 @@ export function App() {
     setShowTranslation(false);
     setActiveExplanation(null);
     setAiError(null);
+    setHintWordStart(null);
+    setHintStage(0);
+    setHintClueText(null);
+    setLoadingHint(false);
   }, []);
 
   const goToPhrase = useCallback(
@@ -337,21 +364,62 @@ export function App() {
     playerRef.current?.playSegment(currentPhrase.start, currentPhrase.end);
   }, [currentPhrase]);
 
-  const handleHint = useCallback(() => {
-    if (!currentPhrase || cursor >= tokens.length) return;
-    const nextIdx = findHintEndIndex(tokens, cursor);
+  const handleHint = useCallback(async () => {
+    if (!currentPhrase || cursor >= tokens.length || loadingHint) return;
+    const range = getCurrentWordRange(tokens, cursor);
+    if (!range) return;
+
+    const effectiveStage: 0 | 1 | 2 = hintWordStart === range.start ? hintStage : 0;
+
+    // Nível 1: mostra definição/pista da palavra (sem revelar letras)
+    if (effectiveStage === 0) {
+      setLoadingHint(true);
+      setHintWordStart(range.start);
+      try {
+        const clue = await getWordClue(range.word, range.letterCount);
+        setHintClueText(clue);
+        setHintStage(1);
+      } finally {
+        setLoadingHint(false);
+      }
+      return;
+    }
+
+    // Nível 2: revela apenas a próxima letra (1ª letra faltando)
+    if (effectiveStage === 1) {
+      const nextCursor = findNextTypeableIndex(tokens, cursor + 1);
+      setHintedIndices((prev) => new Set(prev).add(cursor));
+      setCursor(nextCursor);
+      if (nextCursor >= tokens.length) {
+        setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
+        setHintStage(0);
+        setHintClueText(null);
+      } else if (nextCursor >= range.end) {
+        // Era uma palavra de 1 letra só — avança limpo para a próxima palavra
+        setHintStage(0);
+        setHintClueText(null);
+      } else {
+        setHintStage(2);
+      }
+      return;
+    }
+
+    // Nível 3: revela o restante da palavra inteira
+    const nextWordIdx = findHintEndIndex(tokens, cursor);
     setHintedIndices((prev) => {
       const copy = new Set(prev);
-      for (let i = cursor; i < nextIdx; i++) {
+      for (let i = cursor; i < nextWordIdx; i++) {
         if (tokens[i]?.isTypeable) copy.add(i);
       }
       return copy;
     });
-    setCursor(nextIdx);
-    if (nextIdx >= tokens.length) {
+    setCursor(nextWordIdx);
+    setHintStage(0);
+    setHintClueText(null);
+    if (nextWordIdx >= tokens.length) {
       setCompletedIds((prev) => new Set(prev).add(currentPhrase.id));
     }
-  }, [currentPhrase, cursor, tokens]);
+  }, [currentPhrase, cursor, tokens, loadingHint, hintWordStart, hintStage]);
 
   const handleExplainPhrase = async () => {
     if (!lesson || !currentPhrase) return;
@@ -441,29 +509,29 @@ export function App() {
         return;
       }
 
-      // Repeat current phrase: Tab or Ctrl+R
-      if (event.key === "Tab" || (event.ctrlKey && event.key.toLowerCase() === "r")) {
+      // Repeat current phrase: Tab or Alt+R (browser-safe, never reloads page)
+      if (event.key === "Tab" || (event.altKey && event.key.toLowerCase() === "r")) {
         event.preventDefault();
         handleRepeatPhrase();
         return;
       }
 
-      // Pause / Resume: Escape or Ctrl+Space
-      if (event.key === "Escape" || (event.ctrlKey && event.code === "Space")) {
+      // Pause / Resume: Escape or Alt+Space
+      if (event.key === "Escape" || (event.altKey && event.code === "Space")) {
         event.preventDefault();
         playerRef.current?.togglePlay();
         return;
       }
 
-      // Hint next word: Ctrl+H
-      if (event.ctrlKey && event.key.toLowerCase() === "h") {
+      // Progressive Hint (3 stages): Alt+H or F2 (browser-safe, never opens History)
+      if ((event.altKey && event.key.toLowerCase() === "h") || event.key === "F2") {
         event.preventDefault();
-        handleHint();
+        void handleHint();
         return;
       }
 
-      // Toggle translation: Ctrl+T
-      if (event.ctrlKey && event.key.toLowerCase() === "t") {
+      // Toggle translation: Alt+T or F4 (browser-safe, never opens a new browser tab)
+      if ((event.altKey && event.key.toLowerCase() === "t") || event.key === "F4") {
         event.preventDefault();
         setShowTranslation((prev) => !prev);
         return;
@@ -813,7 +881,7 @@ export function App() {
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={() => playerRef.current?.togglePlay()}
-                    title="Pausar / Continuar (Esc ou Ctrl + Espaço)"
+                    title="Pausar / Continuar (Esc ou Alt + Espaço)"
                   >
                     {isPlaying ? <Pause size={15} /> : <Play size={15} />}
                     {isPlaying ? "Pausar" : "Ouvir"}
@@ -823,7 +891,7 @@ export function App() {
                     type="button"
                     className="btn btn-secondary btn-sm"
                     onClick={handleRepeatPhrase}
-                    title="Repetir frase (Tab ou Ctrl + R)"
+                    title="Repetir frase (Tab ou Alt + R)"
                   >
                     <RotateCcw size={15} />
                     Repetir
@@ -844,12 +912,16 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={handleHint}
-                    disabled={isComplete}
-                    title="Revelar próxima palavra (Ctrl + H)"
+                    onClick={() => void handleHint()}
+                    disabled={isComplete || loadingHint}
+                    title="Dica progressiva em 3 níveis (Alt + H ou F2)"
                   >
-                    <HelpCircle size={15} />
-                    Dica
+                    {loadingHint ? <Loader2 size={15} className="spin" /> : <HelpCircle size={15} />}
+                    {hintStage === 0
+                      ? "Dica (1/3)"
+                      : hintStage === 1
+                        ? "Dica: Letra (2/3)"
+                        : "Dica: Palavra (3/3)"}
                   </button>
 
                   <button
@@ -878,6 +950,8 @@ export function App() {
                 tokens={tokens}
                 cursor={cursor}
                 hintedIndices={hintedIndices}
+                hintStage={hintStage}
+                hintClueText={hintClueText}
                 errorTick={errorTick}
                 isComplete={isComplete}
                 accuracy={accuracy}
@@ -942,16 +1016,16 @@ export function App() {
 
               <div className="shortcuts-bar">
                 <span>
-                  <kbd>Tab</kbd> Repetir
+                  <kbd>Tab</kbd> / <kbd>Alt</kbd>+<kbd>R</kbd> Repetir
                 </span>
                 <span>
                   <kbd>Esc</kbd> Pausar/Ouvir
                 </span>
                 <span>
-                  <kbd>Ctrl</kbd>+<kbd>H</kbd> Dica
+                  <kbd>Alt</kbd>+<kbd>H</kbd> Dica (1/3→3/3)
                 </span>
                 <span>
-                  <kbd>Ctrl</kbd>+<kbd>T</kbd> Tradução
+                  <kbd>Alt</kbd>+<kbd>T</kbd> Tradução
                 </span>
                 <span>
                   <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> Trocar frase
